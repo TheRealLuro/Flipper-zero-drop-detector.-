@@ -14,13 +14,17 @@
 #include <string.h>
 
 /*
- * Per-feature normalization (a_mag_sq, g_mag_sq, a_mag_sq_delta, g_mag_sq_delta).
- * Baked from model/data/TRAIN.bin's header (printed by data.py as FEATURE_MEAN /
- * FEATURE_INV_STD). Inference applies: x_norm = (x - mean) * inv_std.
+ * Fallback per-feature normalization (a_mag_sq, g_mag_sq, a_mag_sq_delta,
+ * g_mag_sq_delta) for a model.json that has no "normalization" block.
+ * These are the stats the shipped weights were trained with (run 2026-05-27_08-04-51,
+ * TRAIN.bin as of commit 5d446df) and only fit those weights. Rebuilding TRAIN.bin
+ * changes its stats but not the weights, so do not copy new ones here without
+ * retraining. test/model_host_test.c checks them against the run's metrics.
+ * Inference applies: x_norm = (x - mean) * inv_std.
  */
-static const float FEATURE_MEAN[DROP_N_FEAT] = {4.1226315f, 81886.84f, -0.000504415f, 326.7362f};
+static const float FEATURE_MEAN[DROP_N_FEAT] = {1.16760099f, 13495.167f, -0.000142510631f, 5.64227629f};
 static const float FEATURE_INV_STD[DROP_N_FEAT] =
-    {0.032043703f, 1.824883e-06f, 0.04735394f, 3.3177873e-06f};
+    {0.203614026f, 1.18706657e-05f, 0.307691723f, 2.17649667e-05f};
 
 /* ---------------- JSON weight parsing ---------------- */
 
@@ -61,6 +65,25 @@ static int json_floats(const char* json, const char* obj_key, const char* arr_ke
     return n;
 }
 
+/* Reads the normalization the weights were trained with, or falls back to the
+ * constants above when model.json predates the "normalization" block. */
+static bool parse_normalization(DropModel* model, const char* json) {
+    model->has_norm = strstr(json, "\"normalization\"") != NULL;
+    if(!model->has_norm) {
+        memcpy(model->feat_mean, FEATURE_MEAN, sizeof(FEATURE_MEAN));
+        memcpy(model->feat_inv_std, FEATURE_INV_STD, sizeof(FEATURE_INV_STD));
+        return true;
+    }
+    float std[DROP_N_FEAT];
+    if(json_floats(json, "normalization", "mean", model->feat_mean, DROP_N_FEAT) != DROP_N_FEAT) return false;
+    if(json_floats(json, "normalization", "std", std, DROP_N_FEAT) != DROP_N_FEAT) return false;
+    for(int f = 0; f < DROP_N_FEAT; f++) {
+        if(!(std[f] > 0.0f)) return false; /* also catches NaN */
+        model->feat_inv_std[f] = 1.0f / std[f];
+    }
+    return true;
+}
+
 bool model_parse(DropModel* model, const char* json) {
     if(!model || !json) return false;
     if(json_floats(json, "conv1d", "weight", model->conv_w, DROP_CONV_OUT * DROP_N_FEAT * DROP_CONV_K) !=
@@ -72,7 +95,7 @@ bool model_parse(DropModel* model, const char* json) {
         return false;
     if(json_floats(json, "dense_0", "bias", model->dense_b, DROP_NUM_CLASSES) != DROP_NUM_CLASSES)
         return false;
-    return true;
+    return parse_normalization(model, json);
 }
 
 /* ---------------- Forward pass ---------------- */
@@ -92,7 +115,7 @@ int model_infer(const DropModel* model, const float ring[][6], int head, float o
         float raw[DROP_N_FEAT] = {a, g, a - a_prev, g - g_prev};
         int j = t - 1;
         for(int f = 0; f < DROP_N_FEAT; f++)
-            feat[f * DROP_N_FEAT_VEC + j] = (raw[f] - FEATURE_MEAN[f]) * FEATURE_INV_STD[f];
+            feat[f * DROP_N_FEAT_VEC + j] = (raw[f] - model->feat_mean[f]) * model->feat_inv_std[f];
     }
 
     /* Conv1D -> ReLU -> GlobalMaxPool, folded into one pass: keep only the max
@@ -177,6 +200,8 @@ bool model_load_json(DropModel* model, const char* path) {
         buf[size] = '\0';
         ok = model_parse(model, buf);
         if(!ok) FURI_LOG_E(TAG, "parse failed for %s", path);
+        if(ok && !model->has_norm)
+            FURI_LOG_W(TAG, "%s has no normalization; using the shipped model's", path);
     } while(0);
 
     if(buf) free(buf);

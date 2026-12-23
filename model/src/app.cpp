@@ -322,6 +322,20 @@ static void apply_normalization(std::vector<float>& X, int32_t N, int32_t T, int
             X[i * F + f] = (X[i * F + f] - mean[f]) / std_[f];
 }
 
+// Converts a dataset loaded from a .bin to other normalization stats. Returns false if
+// it already uses them.
+static bool renormalize(DatasetOpener::Dataset& d, const NormStats& to) {
+    if (d.mean == to.mean && d.std == to.std) return false;
+    for (size_t i = 0; i < d.X.size(); i++) {
+        const size_t f = i % d.F;
+        const double raw = static_cast<double>(d.X[i]) * d.std[f] + d.mean[f];
+        d.X[i] = static_cast<float>((raw - to.mean[f]) / to.std[f]);
+    }
+    d.mean = to.mean;
+    d.std  = to.std;
+    return true;
+}
+
 static void save_bin(const fs::path& path,
                      const std::vector<float>& X, const std::vector<int32_t>& y,
                      const std::vector<float>& mean, const std::vector<float>& std_,
@@ -544,7 +558,7 @@ static void worker_train(AppState& s) {
                &m);
 
     L.log("\nExporting weights...\n");
-    export_model_json(model, fs::path(s.train_model_out), &arch);
+    export_model_json(model, fs::path(s.train_model_out), {tr.mean, tr.std}, &arch);
     L.logf("Wrote weights to %s\n", s.train_model_out);
 
     // Archive this run so it can be compared against past attempts later.
@@ -553,6 +567,24 @@ static void worker_train(AppState& s) {
 
     L.log("=== done ===\n");
     s.runs_refresh = true;  // Runs tab will re-scan the folder on next render
+}
+
+// Normalization stats for a model: the ones stored with its weights, or TRAIN.bin's for
+// a model.json that has none.
+static NormStats model_norm(Logger& L, const char* model_path, const char* train_bin) {
+    const char* src = model_path;
+    NormStats norm;
+    if (auto stored = read_norm_from_json(fs::path(model_path))) {
+        norm = *stored;
+    } else {
+        auto tr = DatasetOpener::load_bin(train_bin);
+        norm = {tr.mean, tr.std};
+        src = train_bin;
+        L.logf("WARNING: %s has no normalization stats. Results are only valid if it was trained on this %s.\n",
+               model_path, train_bin);
+    }
+    L.logf("Normalization from %s  (mean[0]=%.4g)\n", src, norm.mean[0]);
+    return norm;
 }
 
 // --- Predict worker (CSV -> per-window probabilities) ---
@@ -566,8 +598,7 @@ static void worker_predict(AppState& s) {
     L.logf("CSV: %s  (%zu rows)\n", csv.string().c_str(), rows.size());
     if (rows.size() < 250) { L.log("Need at least 250 rows for one window.\n"); return; }
 
-    auto norm = DatasetOpener::load_bin(s.predict_train_bin);
-    L.logf("Normalization from %s  (mean[0]=%.4g)\n", s.predict_train_bin, norm.mean[0]);
+    const NormStats norm = model_norm(L, s.predict_model, s.predict_train_bin);
 
     ArchSpec arch = read_arch_from_json(fs::path(s.predict_model));
     auto model = build_model(4u, 4u, arch);
@@ -637,8 +668,12 @@ static void worker_tune(AppState& s) {
     dataset_build::build_from_files(user_files, X_user, y_user, N_user,
                                     s.tune_stride_auto, s.tune_stride, s.tune_target_wins);
     L.logf("User windows: %d\n", N_user);
-    // Apply ORIGINAL normalization from TRAIN.bin -- do not refit.
-    dataset_build::apply_normalization(X_user, N_user, tr.T, tr.F, tr.mean, tr.std);
+    // Everything the model sees uses the normalization it was trained with -- do not refit.
+    // TRAIN.bin/TEST.bin may have been rebuilt since, so convert them if their stats differ.
+    const NormStats norm = model_norm(L, s.tune_model_in, s.tune_train_bin);
+    dataset_build::apply_normalization(X_user, N_user, tr.T, tr.F, norm.mean, norm.std);
+    if (dataset_build::renormalize(tr, norm))
+        L.logf("Converted %s to the model's normalization\n", s.tune_train_bin);
 
     // Concatenate original + user
     std::vector<float> X_mix(tr.X);
@@ -658,7 +693,10 @@ static void worker_tune(AppState& s) {
 
     DatasetOpener::Dataset te{};
     bool have_test = fs::is_regular_file(s.tune_test_bin);
-    if (have_test) te = DatasetOpener::load_bin(s.tune_test_bin);
+    if (have_test) {
+        te = DatasetOpener::load_bin(s.tune_test_bin);
+        dataset_build::renormalize(te, norm);
+    }
     TrainMetrics m{};
     train_loop(s, model, X_mix, y_mix, N_mix, tr.T, tr.F,
                s.tune_epochs, s.tune_lr,
@@ -666,7 +704,7 @@ static void worker_tune(AppState& s) {
                &m);
 
     fs::path out = s.tune_keep_old ? fs::path("model_tuned.json") : fs::path(s.tune_model_in);
-    export_model_json(model, out, &arch);
+    export_model_json(model, out, norm, &arch);
     L.logf("Wrote tuned weights to %s\n", out.string().c_str());
     if (s.tune_keep_old) L.logf("(original %s preserved)\n", s.tune_model_in);
 
@@ -1511,7 +1549,7 @@ static void render_predict_tab(AppState& s) {
             if (card_header(s, "##pred_inputs", "Inputs")) {
                 labeled_path("##p_csv",   "CSV path",   s.predict_csv,       sizeof(s.predict_csv),       PickKind::FileOpen, "CSV files\0*.csv\0All files\0*.*\0");
                 labeled_path("##p_model", "model.json", s.predict_model,     sizeof(s.predict_model),     PickKind::FileOpen, "JSON model\0*.json\0All files\0*.*\0");
-                labeled_path("##p_train", "TRAIN.bin",  s.predict_train_bin, sizeof(s.predict_train_bin), PickKind::FileOpen, "Binary dataset\0*.bin\0All files\0*.*\0");
+                labeled_path("##p_train", "TRAIN.bin (if model.json has no normalization)", s.predict_train_bin, sizeof(s.predict_train_bin), PickKind::FileOpen, "Binary dataset\0*.bin\0All files\0*.*\0");
                 ImGui::Checkbox("Auto stride (target N windows for this CSV)", &s.predict_stride_auto);
                 if (s.predict_stride_auto) {
                     labeled_int("##p_tw", "Target windows", &s.predict_target_wins, 5, 25);

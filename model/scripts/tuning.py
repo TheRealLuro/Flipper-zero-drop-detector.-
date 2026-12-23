@@ -14,8 +14,8 @@ Expected user_data/ layout (same as drop_detect/):
         drop/      *.csv     (optional)
 
 Any missing class folder is silently skipped — fine-tune only the classes the user
-provided samples for. Normalization stats from the original TRAIN.bin are reused
-(so on-device FEATURE_MEAN / FEATURE_INV_STD constants don't change).
+provided samples for. The normalization stats the model was trained with (stored in
+model.json) are kept, and written back with the tuned weights.
 """
 
 import argparse
@@ -49,6 +49,10 @@ ARCH = {
     "hidden_units": 16,
 }
 
+# (mean, std) the loaded weights were trained with. Set by load_model_json() from the
+# model.json normalization block; None for legacy files that lack one.
+NORM = None
+
 
 # ---------- I/O ----------
 
@@ -66,15 +70,19 @@ def load_train_bin(path):
 def load_model_json(path):
     """Reads conv1d/dense weights and biases from model.json.
 
-    Also populates module-level ARCH / KERNEL / STRIDE / CONV_OUT from the
-    arch block so the conv forward/backward use the same stride/kernel the
-    C++ trainer chose. Falls back to defaults if arch is missing.
+    Also populates module-level NORM from the normalization block, and ARCH /
+    KERNEL / STRIDE / CONV_OUT from the arch block so the conv forward/backward
+    use the same stride/kernel the C++ trainer chose. Falls back to defaults if
+    arch is missing.
 
     Accepts both the modern "dense_0" key and the legacy "dense" key.
     """
-    global KERNEL, STRIDE, CONV_OUT, ARCH
+    global KERNEL, STRIDE, CONV_OUT, ARCH, NORM
     with open(path, "r") as f:
         m = json.load(f)
+
+    norm = m.get("normalization")
+    NORM = (np.array(norm["mean"], dtype=np.float32), np.array(norm["std"], dtype=np.float32)) if norm else None
 
     arch = m.get("arch") or {}
     ARCH = {
@@ -102,7 +110,15 @@ def load_model_json(path):
     return conv_w, conv_b, dense_w, dense_b
 
 
-def save_model_json(path, conv_w, conv_b, dense_w, dense_b):
+def renormalize(X, old, new):
+    """Converts windows normalized with the (mean, std) pair `old` to the pair `new`."""
+    if all(np.array_equal(a, b) for a, b in zip(old, new)):
+        return X
+    (old_mean, old_std), (new_mean, new_std) = old, new
+    return ((X.astype(np.float64) * old_std + old_mean - new_mean) / new_std).astype(np.float32)
+
+
+def save_model_json(path, conv_w, conv_b, dense_w, dense_b, mean, std):
     """Writes back in the same shape main.cpp's export_model_json emits.
 
     Preserves the arch block so re-loading recovers the same stride/kernel.
@@ -112,6 +128,7 @@ def save_model_json(path, conv_w, conv_b, dense_w, dense_b):
         return [float(x) for x in arr.flatten()]
     out = {
         "arch": ARCH,
+        "normalization": {"mean": floats(mean), "std": floats(std)},
         "conv1d": {
             "weight_shape": list(conv_w.shape),
             "weight": floats(conv_w),
@@ -159,7 +176,7 @@ def load_user_data(folder, mean, std):
 
     X = np.array(X, dtype=np.float32)
     y = np.array(y, dtype=np.int64)
-    # Apply the existing normalization stats from TRAIN.bin — do NOT refit.
+    # Apply the model's existing normalization stats — do NOT refit.
     X = ((X - mean) / std).astype(np.float32)
     return X, y, per_class_counts
 
@@ -438,7 +455,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--user-data", default="user_data", help="folder with idle/walking/fidget/drop subdirs")
     ap.add_argument("--model",     default="model.json", help="input weights")
-    ap.add_argument("--train-bin", default="TRAIN.bin",  help="original training set (for mixing + normalization stats)")
+    ap.add_argument("--train-bin", default="TRAIN.bin",  help="original training set (for mixing)")
     ap.add_argument("--test-bin",  default="TEST.bin",   help="evaluation set used for BEFORE/AFTER readout")
     ap.add_argument("--epochs",    type=int, default=5)
     ap.add_argument("--lr",        type=float, default=0.005)
@@ -467,7 +484,13 @@ def main():
     print(f"  conv1d {conv_w.shape}  dense {dense_w.shape}")
 
     print(f"Loading {args.train_bin} ...")
-    X_orig, y_orig, mean, std = load_train_bin(args.train_bin)
+    X_orig, y_orig, *bin_norm = load_train_bin(args.train_bin)
+    if NORM is None:
+        print(f"WARNING: {args.model} has no normalization stats; using the ones in {args.train_bin}. "
+              "This is only valid if the model was trained on that file.")
+    mean, std = NORM or bin_norm
+    # TRAIN.bin may have been rebuilt since the model was trained.
+    X_orig = renormalize(X_orig, bin_norm, (mean, std))
     print(f"  N={len(X_orig)}  mean[0]={mean[0]:.4g}  std[0]={std[0]:.4g}")
 
     print(f"Loading user data from {args.user_data}/ ...")
@@ -492,7 +515,8 @@ def main():
 
     # Optional eval set — only used to print BEFORE/AFTER. Falls back to user windows if no test bin.
     if os.path.isfile(args.test_bin):
-        X_eval, y_eval, _, _ = load_train_bin(args.test_bin)
+        X_eval, y_eval, *eval_norm = load_train_bin(args.test_bin)
+        X_eval = renormalize(X_eval, eval_norm, (mean, std))
     else:
         print(f"  (no {args.test_bin}; using user data as eval set)")
         X_eval, y_eval = X_user, y_user
@@ -504,7 +528,7 @@ def main():
     )
 
     out_path = "model_tuned.json" if args.keep_old else args.model
-    save_model_json(out_path, conv_w, conv_b, dense_w, dense_b)
+    save_model_json(out_path, conv_w, conv_b, dense_w, dense_b, mean, std)
     print(f"\nWrote tuned weights to {out_path}")
     if args.keep_old:
         print(f"(original {args.model} preserved)")
