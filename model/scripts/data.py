@@ -173,6 +173,8 @@ def _print_normalization_stats(mean, std):
     inv_std = (1.0 / std).astype(np.float32)
     feat_names = ["a_mag_sq", "g_mag_sq", "a_mag_sq_delta", "g_mag_sq_delta"]
     print()
+    print("// For reference. These only fit a model trained on this TRAIN.bin; the trainer stores")
+    print("// them in its model.json, so do not paste them next to weights from an earlier run.")
     print("// Per-feature normalization (" + ", ".join(feat_names) + ")")
     print("static const float FEATURE_MEAN[4]    = { " +
           ", ".join(f"{m:.9g}f" for m in mean) + " };")

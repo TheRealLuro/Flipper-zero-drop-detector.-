@@ -8,11 +8,10 @@
  *     -> Dense(8 -> 4)
  *     -> Softmax  => P(idle, walking, fidget, drop)
  *
- * Weights are loaded at runtime from model.json (keys "conv1d" and "dense_0").
- * The per-feature normalization constants are NOT in model.json — they live in
- * TRAIN.bin's header — so they are baked into model.c (see FEATURE_MEAN /
- * FEATURE_INV_STD there). If the feature pipeline in model/scripts/data.py
- * changes, re-bake those constants from data.py's printed FEATURE_* arrays.
+ * Weights are loaded at runtime from model.json (keys "conv1d" and "dense_0"),
+ * along with the per-feature normalization they were trained with (key
+ * "normalization"). A model.json written before that key existed falls back to
+ * the constants in model.c, which only fit the originally shipped weights.
  */
 #pragma once
 
@@ -38,17 +37,22 @@ extern "C" {
 #define DROP_CLASS_FIDGET 2
 #define DROP_CLASS_DROP 3
 
-/* Trained weights, laid out exactly as model.json stores them (row-major). */
+/* Trained weights, laid out exactly as model.json stores them (row-major), and
+ * the feature normalization they expect. */
 typedef struct {
     float conv_w[DROP_CONV_OUT * DROP_N_FEAT * DROP_CONV_K]; /* [8][4][7] = 224 */
     float conv_b[DROP_CONV_OUT]; /* 8  */
     float dense_w[DROP_NUM_CLASSES * DROP_CONV_OUT]; /* [4][8] = 32 */
     float dense_b[DROP_NUM_CLASSES]; /* 4  */
+    float feat_mean[DROP_N_FEAT]; /* x_norm = (x - mean) * inv_std */
+    float feat_inv_std[DROP_N_FEAT];
+    bool has_norm; /* false: model.json had no normalization, model.c's constants are used */
 } DropModel;
 
 /*
- * Parse weights from an in-memory, NUL-terminated model.json buffer.
- * Returns true only if all four arrays were found with the exact expected counts.
+ * Parse weights and normalization from an in-memory, NUL-terminated model.json buffer.
+ * Returns true only if all four weight arrays were found with the exact expected
+ * counts and the normalization, when present, is complete and usable.
  * Pure C (no firmware deps) so it can be unit-tested on a host.
  */
 bool model_parse(DropModel* model, const char* json);

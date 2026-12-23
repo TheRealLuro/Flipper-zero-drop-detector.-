@@ -869,6 +869,40 @@ static std::vector<float> json_floats(const std::string& json,
     return out;
 }
 
+// Per-feature normalization, x_norm = (x - mean) / std. It belongs to the weights: a
+// model only works with the stats it was trained with, so both live in model.json.
+struct NormStats {
+    std::vector<float> mean;
+    std::vector<float> std;
+};
+
+// Reads the "normalization" block of a model.json. Empty for files that predate it.
+static std::optional<NormStats> read_norm_from_json(const std::filesystem::path& json_path) {
+    const std::string json = read_text_file(json_path);
+    if (json.find("\"normalization\"") == std::string::npos) return std::nullopt;
+    NormStats n{json_floats(json, "normalization", "mean"), json_floats(json, "normalization", "std")};
+    if (n.mean.size() != 4 || n.std.size() != 4)
+        throw std::runtime_error("model.json normalization must have 4 means and 4 stds");
+    for (float s : n.std)
+        if (!(s > 0.0f)) throw std::runtime_error("model.json normalization has a std that is not positive");
+    return n;
+}
+
+static void dump_norm(std::ostringstream& os, const NormStats& norm) {
+    auto floats = [&os](const std::vector<float>& v) {
+        for (size_t i = 0; i < v.size(); i++) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%.9g", static_cast<double>(v[i]));
+            os << (i ? ", " : "") << buf;
+        }
+    };
+    os << "  \"normalization\": {\n    \"mean\": [";
+    floats(norm.mean);
+    os << "],\n    \"std\": [";
+    floats(norm.std);
+    os << "]\n  },\n";
+}
+
 // Copies a flat float buffer into the given tensor's storage. Caller must ensure sizes match.
 static void tensor_assign_flat(Tensors::Tensor& t, const std::vector<float>& src) {
     if (src.size() != t.numel())
@@ -993,7 +1027,7 @@ static std::vector<std::array<float, 6>> read_imu_csv(const std::filesystem::pat
 //   f1: gx^2 + gy^2 + gz^2
 //   f2: f0(t) - f0(t-1)
 //   f3: f1(t) - f1(t-1)
-// Then per-feature normalization (x - mean) * inv_std using the same stats data.py produced.
+// Then per-feature normalization (x - mean) / std with the stats the model was trained with.
 static Tensors::Tensor make_window_tensor(const std::vector<std::array<float, 6>>& rows,
                                           size_t start,
                                           const std::vector<float>& mean,
@@ -1022,7 +1056,8 @@ static Tensors::Tensor make_window_tensor(const std::vector<std::array<float, 6>
 }
 
 // Run prediction on every WINDOW-sized window of a CSV, stride=125 (matches data.py).
-// Loads weights from model.json and normalization stats from TRAIN.bin in the dataset_dir.
+// Loads weights and normalization stats from model.json; TRAIN.bin is only read for a
+// model.json that has no normalization stats.
 static int run_predict(const std::filesystem::path& csv_path,
                        const std::filesystem::path& model_json,
                        const std::filesystem::path& norm_bin) {
@@ -1039,9 +1074,19 @@ static int run_predict(const std::filesystem::path& csv_path,
     }
     printf("CSV: %s  (%zu rows)\n", csv_path.string().c_str(), rows.size());
 
-    auto norm = DatasetOpener::load_bin(norm_bin.string().c_str());
+    NormStats norm;
+    std::filesystem::path norm_src = model_json;
+    if (auto stored = read_norm_from_json(model_json)) {
+        norm = *stored;
+    } else {
+        auto train = DatasetOpener::load_bin(norm_bin.string().c_str());
+        norm = {train.mean, train.std};
+        norm_src = norm_bin;
+        printf("WARNING: %s has no normalization stats. Predictions are only valid if it was trained on this %s.\n",
+               model_json.string().c_str(), norm_bin.string().c_str());
+    }
     printf("Normalization stats from %s  (mean[0]=%.4g, std[0]=%.4g)\n",
-           norm_bin.string().c_str(), norm.mean[0], norm.std[0]);
+           norm_src.string().c_str(), norm.mean[0], norm.std[0]);
 
     ArchSpec arch = read_arch_from_json(model_json);
     auto model = build_model(CHANNELS, NUM_CLASSES, arch);
@@ -1081,6 +1126,7 @@ static int run_predict(const std::filesystem::path& csv_path,
 
 static void export_model_json(const Layers::Sequential& model,
                               const std::filesystem::path& out_path,
+                              const NormStats& norm,
                               const ArchSpec* arch = nullptr) {
     std::ostringstream os;
     os << "{\n";
@@ -1095,6 +1141,7 @@ static void export_model_json(const Layers::Sequential& model,
         os << "    \"hidden_units\": "  << arch->hidden_units  << "\n";
         os << "  },\n";
     }
+    dump_norm(os, norm);
 
     bool first = true;
     int dense_idx = 0;

@@ -4,7 +4,8 @@
  *
  *   model_host_test <model.json> <TEST.bin> [metrics.json]
  *       Runs model_infer() over every window of a dataset. With metrics.json,
- *       fails unless the result matches the metrics recorded for that run.
+ *       fails unless the result matches the metrics recorded for that run and
+ *       the normalization in model.json is the one used.
  *
  *   model_host_test --replay <model.json> <recording.csv>...
  *       Plays raw IMU recordings through the same schedule as monitor.c and
@@ -142,6 +143,53 @@ static void check_dataset(const DropModel* model, const char* bin_path, const ch
     free(d.y);
 }
 
+/* ---------------- normalization in model.json ---------------- */
+
+/* Copy of `json` with its "normalization" block hidden and `block` put in its place. */
+static char* with_normalization(const char* json, const char* block) {
+    size_t len = strlen(json) + strlen(block) + 1;
+    char* out = malloc(len);
+    const char* brace = strchr(json, '{');
+    if(!out || !brace) die("cannot edit", "model.json");
+    snprintf(out, len, "{%s%s", block, brace + 1);
+    char* old = strstr(out + 1 + strlen(block), "\"normalization\"");
+    if(old) old[1] = 'x';
+    return out;
+}
+
+static bool parse_with(DropModel* model, const char* json, const char* block) {
+    char* edited = with_normalization(json, block);
+    bool ok = model_parse(model, edited);
+    free(edited);
+    return ok;
+}
+
+static void check_normalization(const DropModel* shipped, const char* json, const char* bin_path) {
+    static float ring[DROP_WINDOW][6];
+    static DropModel other;
+    float want[DROP_NUM_CLASSES], got[DROP_NUM_CLASSES];
+    Dataset d = load_dataset(bin_path);
+    rebuild_window(&d, 0, ring);
+    model_infer(shipped, (const float(*)[6])ring, 0, want);
+
+    check(strstr(json, "\"normalization\"") != NULL, "model.json carries its normalization");
+    check(parse_with(&other, json, ""), "model.json without normalization still loads");
+    model_infer(&other, (const float(*)[6])ring, 0, got);
+    check(memcmp(want, got, sizeof(got)) == 0, "constants in model.c match model.json");
+
+    check(parse_with(&other, json, "\"normalization\": {\"mean\": [0, 0, 0, 0], \"std\": [1, 1, 1, 1]},"),
+          "other normalization loads");
+    model_infer(&other, (const float(*)[6])ring, 0, got);
+    check(memcmp(want, got, sizeof(got)) != 0, "normalization is read from model.json");
+
+    check(!parse_with(&other, json, "\"normalization\": {\"mean\": [0, 0, 0, 0], \"std\": [1, 0, 1, 1]},"),
+          "zero std is rejected");
+    check(!parse_with(&other, json, "\"normalization\": {\"mean\": [0, 0, 0], \"std\": [1, 1, 1, 1]},"),
+          "incomplete normalization is rejected");
+    free(d.x);
+    free(d.y);
+}
+
 /* ---------------- recordings ---------------- */
 
 /* True if the recording would sound the siren. Mirrors the loop in monitor.c. */
@@ -197,6 +245,7 @@ int main(int argc, char** argv) {
         printf("%d of %d recordings sounded the siren\n", sirens, argc - 3);
     } else {
         check_dataset(&model, argv[2], argc == 4 ? argv[3] : NULL);
+        if(argc == 4) check_normalization(&model, json, argv[2]);
     }
     free(json);
     if(failures) printf("%d check(s) failed\n", failures);
