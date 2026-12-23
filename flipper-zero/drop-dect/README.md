@@ -34,11 +34,23 @@ imu.c / imu.h           reading the motion sensor
 drop_dect_app.c         the app
 drop_dect_svc.c         the background service
 driver/                 the sensor driver (copied from ../expo_app)
-assets/model.json       the trained weights
+assets/model.json       the trained weights and their normalization
+test/                   runs model.c on a PC and checks it against the recorded metrics
 ```
+
+## Checking the model on a PC
+
+```powershell
+cmake -S flipper-zero\drop-dect\test -B build-host
+cmake --build build-host --config Release
+ctest --test-dir build-host -C Release --output-on-failure
+```
+
+Run this from the repository root after changing `model.c` or `assets/model.json`. It feeds a test set through the same code the Flipper runs and fails if the result doesn't match the metrics recorded for the shipped model. If you ship a different model, point `RUN_DIR` in `test/CMakeLists.txt` at its run folder, put the `TEST.bin` it was scored on there, and update the fallback constants in `model.c`.
 
 ## Things worth knowing
 
-- The weights load from `model.json` at startup. The numbers used to normalize the sensor readings are not in that file, so they live in `model.c`. If you retrain, copy the new `model.json` into `assets/`. If you change how features are built in `model/scripts/data.py`, update those constants too. The script prints them when it runs.
+- The weights load from `model.json` at startup, together with the numbers used to normalize the sensor readings. The two only work as a pair. If you retrain, copy the new `model.json` into `assets/` and nothing else needs to change.
+- A `model.json` from before the `normalization` block existed still loads, using the constants in `model.c`. Those only fit the shipped weights, so don't use that path for a model you trained yourself.
 - The motion sensor sits on the external GPIO pins. The background service holds those pins the whole time it runs, which can clash with other apps that use the same bus. The app version only holds them while it's open.
 - This only runs the model. Training stays on the PC.

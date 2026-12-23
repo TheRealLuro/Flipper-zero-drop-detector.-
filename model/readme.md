@@ -32,4 +32,4 @@ python tuning.py          # fine-tune model.json on your own recordings
 
 ## Output
 
-The trained weights land in `data/model.json`. That's the file the Flipper detector loads. After retraining, copy it over to `flipper-zero/drop-dect/assets/model.json`.
+The trained weights land in `data/model.json`, along with the normalization stats they were trained with. That's the file the Flipper detector loads. After retraining, copy it over to `flipper-zero/drop-dect/assets/model.json`.
