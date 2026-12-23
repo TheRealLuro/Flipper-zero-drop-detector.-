@@ -15,12 +15,15 @@
 
 /*
  * Per-feature normalization (a_mag_sq, g_mag_sq, a_mag_sq_delta, g_mag_sq_delta).
- * Baked from model/data/TRAIN.bin's header (printed by data.py as FEATURE_MEAN /
- * FEATURE_INV_STD). Inference applies: x_norm = (x - mean) * inv_std.
+ * These are the stats the shipped weights were trained with (run 2026-05-27_08-04-51,
+ * TRAIN.bin as of commit 5d446df) and only fit those weights. Rebuilding TRAIN.bin
+ * changes its stats but not the weights, so do not copy new ones here without
+ * retraining. test/model_host_test.c checks them against the run's metrics.
+ * Inference applies: x_norm = (x - mean) * inv_std.
  */
-static const float FEATURE_MEAN[DROP_N_FEAT] = {4.1226315f, 81886.84f, -0.000504415f, 326.7362f};
+static const float FEATURE_MEAN[DROP_N_FEAT] = {1.16760099f, 13495.167f, -0.000142510631f, 5.64227629f};
 static const float FEATURE_INV_STD[DROP_N_FEAT] =
-    {0.032043703f, 1.824883e-06f, 0.04735394f, 3.3177873e-06f};
+    {0.203614026f, 1.18706657e-05f, 0.307691723f, 2.17649667e-05f};
 
 /* ---------------- JSON weight parsing ---------------- */
 
